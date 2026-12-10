@@ -2,6 +2,7 @@
 Core engine: pull yellow notes out of marked-up drawings and write them into
 the numbered points of an RDS RFI form (RDS-CBD2-RFI-xxxx style).
 """
+import ctypes
 import io
 import os
 import re
@@ -106,76 +107,412 @@ def extract_notes(pdf_path):
 
 
 # ---------------------------------------------------------------- RFI layout
-def find_points_region(rfi_path):
+#
+# The RFI is read the way a person reads it: from what is VISIBLE on the page.
+# The PDF text layer is only used as a helper, because RFI files often carry
+# hidden / stacked copies of the form text that do not appear on paper.
+#
+#  1. find the description section (grey header bar + the rule under the box)
+#  2. split the box into the printed lines of text (from the rendered image)
+#  3. find the first line that starts a point: 1.  1)  (1)  1:  1-  1  a.  i)  •  …
+#     (text layer if it is there, otherwise the shape of the list: a short
+#      marker followed by text whose wrapped lines are indented under it)
+#  4. everything from that line to the bottom of the box is replaced
+#
+# If the box has no list at all, the points go under the existing text; if the
+# box is empty they start at its top. The result says which case was used.
+
+SCALE = 3                       # render scale (1 px = 1/3 pt)
+INK = 140                       # grey level below which a pixel counts as ink
+
+HEADER_WORDS = ("DESCRIPTION OF INFORMATION REQUIRED", "DESCRIPTION OF INFORMATION",
+                "INFORMATION REQUIRED", "DESCRIPTION OF THE INFORMATION",
+                "DESCRIPTION OF REQUEST", "DESCRIPTION OF QUERY", "QUERY DESCRIPTION",
+                "DESCRIPTION")
+
+MARKER_RE = re.compile(r"""^\s*(?:
+      (?:query|qry|q|point|item|no\.?|sl\.?\s*no\.?)\s*[\#]?\s*\d{1,3}(?![\d\-/])\s*[.:)\]\-–—]?   # Query 1 / Q1: / No. 1
+    | [(\[]\s*\d{1,3}\s*[)\]]                                                        # (1) [1]
+    | \d{1,3}\s*[.:)\]\-–—](?!\d)                                                    # 1. 1) 1: 1- (not 1.5)
+    | \d{1,3}(?=\s)                                                                  # 1 followed by a space
+    | [(\[]?[ivxIVX]{1,4}\s*[.)\]]                                                   # i. ii) (iv)
+    | [(\[]?[a-zA-Z]\s*[.)\]](?=\s)                                                  # a. b) (c)
+    | [•●○◦▪■□▫‣⁃∙·\-–—*>➢➤►✓✔o](?=\s)                                               # bullets
+)""", re.X | re.I)
+
+
+class RFILayoutError(ValueError):
+    pass
+
+
+def _runs(flags, max_gap=0):
+    """[(start, end_inclusive)] of consecutive True values, bridging gaps <= max_gap."""
+    out, start, last = [], None, None
+    for i, f in enumerate(flags):
+        if f:
+            if start is None:
+                start = i
+            elif i - last - 1 > max_gap:
+                out.append((start, last))
+                start = i
+            last = i
+    if start is not None:
+        out.append((start, last))
+    return out
+
+
+def _all_chars(tp):
+    """Every text-layer character in content order, with its box and baseline origin."""
+    out = []
+    if tp is None:
+        return out
+    try:
+        n = tp.count_chars()
+    except Exception:  # noqa: BLE001
+        return out
+    ox, oy = ctypes.c_double(), ctypes.c_double()
+    for i in range(n):
+        try:
+            ch = tp.get_text_range(i, 1)
+            l, b, r, t = tp.get_charbox(i)
+        except Exception:  # noqa: BLE001
+            ch, l, b, r, t = "", 0, 0, 0, 0
+        try:
+            pdfium.raw.FPDFText_GetCharOrigin(tp.raw, i, ctypes.byref(ox), ctypes.byref(oy))
+            org = (ox.value, oy.value)
+        except Exception:  # noqa: BLE001
+            org = (l, b)
+        try:
+            fs = float(pdfium.raw.FPDFText_GetFontSize(tp.raw, i))
+        except Exception:  # noqa: BLE001
+            fs = 0.0
+        out.append({"i": i, "c": ch or "", "l": l, "b": b, "r": r, "t": t,
+                    "ox": org[0], "oy": org[1], "fs": fs})
+    return out
+
+
+def _line_text(line, chars, ink, ph, cx0, cx1):
     """
-    Locate the numbered points block in the RFI.
-    Returns dict(x_num, x_text, x_right, first_baseline, top, bottom, font_size, page_h).
+    The real (visible) text of one printed line.
+    RFI PDFs may hold hidden, clipped copies of the form text on top of each other, so
+    we start from a character sitting exactly where the line's ink starts and read
+    the text run forward in content order, keeping it only if its letters are on ink.
     """
-    doc = pdfium.PdfDocument(rfi_path)
-    page = doc[0]
+    S = SCALE
+    top_pt, bot_pt = ph - line["y0"] / S + 1.0, ph - line["y1"] / S - 1.0
+    x0_pt = line["x0"] / S
+    best, best_score = None, 0.0
+    for c in chars:
+        if not c["c"].strip() or abs(c["l"] - x0_pt) > 1.5:
+            continue
+        if not (bot_pt <= c["oy"] <= top_pt):
+            continue
+        run, start, used = [], c, set()
+        for _hop in range(6):                     # the marker and the text may be separate runs
+            last_x = start["l"] - 0.01
+            for c2 in chars[start["i"]:start["i"] + 300]:
+                if c2["c"] in ("\r", "\n"):
+                    break
+                if abs(c2["oy"] - c["oy"]) > 0.6 or c2["l"] < last_x - 0.5 or c2["l"] > cx1 / S:
+                    break
+                if c2["i"] in used:
+                    break
+                used.add(c2["i"])
+                run.append(c2)
+                if c2["c"].strip():
+                    last_x = c2["l"]
+            ends = [c2 for c2 in run if c2["c"].strip()]
+            if not ends:
+                break
+            last_r = max(c2["r"] for c2 in ends)
+            # next piece of text on the same baseline, just to the right (tab gaps allowed)
+            nxt = [c2 for c2 in chars
+                   if c2["c"].strip() and c2["i"] not in used and abs(c2["oy"] - c["oy"]) <= 0.6
+                   and last_r - 0.5 <= c2["l"] <= last_r + 30
+                   and ink.ink_in(int(c2["l"] * S), int((ph - c2["t"]) * S),
+                                  int(c2["r"] * S), int((ph - c2["b"]) * S))]
+            if not nxt:
+                break
+            start = min(nxt, key=lambda c2: (c2["l"], c2["i"]))
+            run.append({"i": -1, "c": " ", "l": last_r, "b": c["b"], "r": last_r, "t": c["t"],
+                        "ox": last_r, "oy": c["oy"], "fs": 0.0})
+        letters = [c2 for c2 in run if c2["c"].strip()]
+        probe = letters[:20]
+        if not probe:
+            continue
+        on_ink = sum(1 for c2 in probe if ink.ink_in(int(c2["l"] * S), int((ph - c2["t"]) * S),
+                                                     int(c2["r"] * S), int((ph - c2["b"]) * S)))
+        score = on_ink / len(probe) + min(len(letters), 40) / 400.0
+        if score > best_score:
+            best, best_score = run, score
+    if best is None or best_score < 0.8:
+        return "", []
+    text = "".join(c["c"] for c in best)
+    return text, [c for c in best if c["c"].strip()]
+
+
+class _Ink:
+    """Fast ink queries on the rendered page."""
+
+    def __init__(self, img):
+        self.W, self.H = img.size
+        self.px = img.load()
+        # per-row ink count over the whole width (used for rules / bars)
+        self.row_full = []
+        x_a, x_b = int(self.W * 0.1), int(self.W * 0.9)
+        step = 3
+        self.full_n = len(range(x_a, x_b, step))
+        for y in range(self.H):
+            self.row_full.append(sum(1 for x in range(x_a, x_b, step) if self.px[x, y] < INK))
+
+    def ink_in(self, x0, y0, x1, y1):
+        x0, x1 = max(0, x0), min(self.W - 1, x1)
+        y0, y1 = max(0, y0), min(self.H - 1, y1)
+        for y in range(y0, y1 + 1):
+            for x in range(x0, x1 + 1):
+                if self.px[x, y] < INK:
+                    return True
+        return False
+
+
+def _region_from_page(page, tp):
     pw, ph = page.get_size()
-    scale = 2
-    img = page.render(scale=scale).to_pil().convert("L")
-    W, H = img.size
-    px = img.load()
+    img = page.render(scale=SCALE).to_pil().convert("L")
+    ink = _Ink(img)
+    W, H, px = ink.W, ink.H, ink.px
+    S = SCALE
 
-    def full_rule(y):
-        dark = sum(1 for x in range(int(W * 0.1), int(W * 0.9), 4) if px[x, y] < 120)
-        return dark > 0.8 * ((int(W * 0.9) - int(W * 0.1)) / 4)
+    # ---- 1. horizontal rules and filled bars across the page
+    full = [c > 0.8 * ink.full_n for c in ink.row_full]
+    bands = _runs(full)                                  # (y0, y1) px
+    bars = [b for b in bands if (b[1] - b[0] + 1) >= 6 * S]    # >= 6pt thick = header bar
+    if not bands:
+        raise RFILayoutError("The RFI page has no table lines. Is it an RFI form?")
 
-    rules = [y for y in range(H) if full_rule(y)]
+    def band_below(y):
+        for b in bands:
+            if b[0] > y + 2 * S:
+                return b
+        return None
 
-    tp = page.get_textpage()
-    # header bar "DESCRIPTION OF INFORMATION REQUIRED": pick the visible one (dark bar behind it)
-    header_bottom = None
-    s = tp.search("DESCRIPTION OF INFORMATION REQUIRED", match_case=False)
-    cands = []
-    while (r := s.get_next()):
-        cands.append(tp.get_charbox(r[0]))
-    for b in sorted(cands, key=lambda b: -b[3]):
-        y_px = int((ph - (b[1] + b[3]) / 2) * scale)
-        if 0 <= y_px < H and px[int(b[0] * scale) - 4, y_px] < 140:  # bar is grey behind the text
-            header_bottom = b[1]
+    # ---- 2. the description header bar
+    chars = _all_chars(tp)
+    header = None
+    if tp is not None:
+        for words in HEADER_WORDS:
+            s = tp.search(words, match_case=False)
+            bar_hits, plain_hits = [], []
+            while (r := s.get_next()):
+                i0, cnt = r
+                l, b, rr, t = tp.get_charbox(i0)
+                cy = int((ph - (b + t) / 2) * S)
+                bar = next((bb for bb in bars if bb[0] - S <= cy <= bb[1] + S), None)
+                if bar:
+                    bar_hits.append(bar)
+                    continue
+                # a plain (not barred) heading: every letter must be visible ink
+                boxes = [tp.get_charbox(j) for j in range(i0, i0 + cnt)]
+                if all(ink.ink_in(int(bx[0] * S), int((ph - bx[3]) * S), int(bx[2] * S),
+                                  int((ph - bx[1]) * S)) for bx in boxes):
+                    plain_hits.append((int((ph - t) * S), int((ph - b) * S) + 2 * S))
+            hits = bar_hits or plain_hits
+            if hits:
+                header = min(hits, key=lambda h: h[0])
+                break
+    how = "header"
+    if header is None:
+        # no readable heading: the bar followed by the tallest box is the description
+        best, best_h = None, 0
+        for b in bars:
+            nb = band_below(b[1])
+            if not nb:
+                continue
+            h = nb[0] - b[1]
+            if h > best_h:
+                best, best_h = b, h
+        if best is None:
+            # no bars at all: take the tallest gap between two table lines
+            for a, nb in zip(bands, bands[1:]):
+                if nb[0] - a[1] > best_h:
+                    best, best_h = a, nb[0] - a[1]
+        if best is None:
+            raise RFILayoutError("Could not find the description section of the RFI.")
+        header, how = best, "layout"
+
+    box_top = header[1] + 1
+    nb = band_below(header[1])
+    box_bot = nb[0] - 1 if nb else int(H * 0.95)
+
+    # ---- 3. left / right border of the box (vertical lines)
+    y_a, y_b = box_top + 2 * S, box_bot - 2 * S
+    if y_b <= y_a:
+        raise RFILayoutError("The description section of the RFI is too small.")
+    ys = range(y_a, y_b, 2)
+    need = 0.9 * len(ys)
+    def vline(x):
+        return sum(1 for y in ys if px[x, y] < INK) >= need
+    left = next((x for x in range(int(W * 0.25), -1, -1) if vline(x)), None)
+    right = next((x for x in range(int(W * 0.75), W) if vline(x)), None)
+    left = left if left is not None else int(W * 0.05)
+    right = right if right is not None else int(W * 0.95)
+    # step inside the border lines
+    while left < W - 1 and px[left + 1, (y_a + y_b) // 2] < INK:
+        left += 1
+    while right > 0 and px[right - 1, (y_a + y_b) // 2] < INK:
+        right -= 1
+    cx0, cx1 = left + 2, right - 2
+
+    # ---- 4. printed lines of text inside the box
+    rows = []
+    for y in range(box_top, box_bot + 1):
+        rows.append(sum(1 for x in range(cx0, cx1) if px[x, y] < INK))
+    lines = []
+    for a, b in _runs([c > 0 for c in rows]):
+        y0, y1 = box_top + a, box_top + b
+        if y1 - y0 < 2 * S:                      # specks / underline fragments
+            continue
+        counts = rows[a:b + 1]
+        peak = max(counts)
+        base = y0 + max(i for i, c in enumerate(counts) if c >= 0.35 * peak)
+        cols = [x for x in range(cx0, cx1) if any(px[x, yy] < INK for yy in range(y0, y1 + 1))]
+        if y1 - y0 < 4 * S and cols[-1] - cols[0] > 0.9 * (cx1 - cx0):
+            continue                             # edge of a bar / table rule, not text
+        # column runs (glyph clusters separated by >= 2.2pt of white)
+        clusters = _runs([any(px[x, yy] < INK for yy in range(y0, y1 + 1)) for x in range(cx0, cx1)],
+                         max_gap=int(2.2 * S))
+        clusters = [(cx0 + c0, cx0 + c1) for c0, c1 in clusters]
+        lines.append({"y0": y0, "y1": y1, "base": base, "x0": cols[0], "x1": cols[-1],
+                      "clusters": clusters})
+
+    # text of each line from the text layer (if the PDF has one)
+    for ln in lines:
+        ln["text"], ln["chars"] = _line_text(ln, chars, ink, ph, cx0, cx1)
+
+    # ---- 5. which line starts the points?
+    def marker_info(i):
+        """(is_marker, x_text_px) for line i."""
+        ln = lines[i]
+        nxt = lines[i + 1] if i + 1 < len(lines) else None
+        hang = nxt is not None and 4 * S <= nxt["x0"] - ln["x0"] <= 40 * S
+        # a) text layer
+        m = MARKER_RE.match(ln["text"]) if ln["text"] else None
+        if m and ln["text"][m.end():].strip():
+            k = len(ln["text"][:m.end()].replace(" ", ""))
+            after = ln["chars"][k] if k < len(ln["chars"]) else None
+            x_text = int(after["l"] * S) if after else (nxt["x0"] if hang else ln["x0"] + int(12.8 * S))
+            return True, x_text
+        if ln["text"]:
+            return False, None
+        # b) no text layer (scanned RFI): a short marker at the start of the line, then
+        #    text that lines up with the indented continuation line (hanging indent),
+        #    or with the text of the next item - the shape of a list.
+        def starts(l):   # possible text-start x positions after a short marker
+            return [c[0] for c in l["clusters"][1:] if c[0] - l["x0"] <= 22 * S]
+
+        for x_text in starts(ln):
+            if hang and abs(nxt["x0"] - x_text) <= 2.5 * S:
+                return True, x_text
+            if nxt is not None and abs(nxt["x0"] - ln["x0"]) <= 1.5 * S \
+                    and any(abs(x2 - x_text) <= 2.5 * S for x2 in starts(nxt)) \
+                    and x_text - ln["x0"] >= 4 * S:
+                return True, x_text            # one-line items, one under the other
+        return False, None
+
+    first, x_text_px = None, None
+    for i in range(len(lines)):
+        ok, xt = marker_info(i)
+        if ok:
+            first, x_text_px = i, xt
             break
 
-    # "1." in the left number column, inside the description block, topmost
-    first = None
-    s = tp.search("1.", match_case=True)
-    while (r := s.get_next()):
-        b = tp.get_charbox(r[0])
-        if b[0] > 47:
-            continue
-        if header_bottom is not None and b[3] > header_bottom:
-            continue
-        # must actually be visible (ink in the render)
-        x0, x1 = int(b[0] * scale), int(b[2] * scale)
-        y0, y1 = int((ph - b[3]) * scale), int((ph - b[1]) * scale)
-        ink = any(px[x, y] < 128 for x in range(x0, x1 + 1) for y in range(y0, y1 + 1) if 0 <= x < W and 0 <= y < H)
-        if ink and (first is None or b[1] > first[1]):
-            first = b
-    doc.close()
+    # font size: the size printed in the box, else from the line pitch, else 9pt
+    sizes = sorted(c["fs"] for ln in lines for c in ln["chars"] if 5 <= c["fs"] <= 16)
+    font_size = sizes[len(sizes) // 2] if sizes else None
+    if font_size is None and len(lines) >= 2:
+        pitches = sorted((b["base"] - a["base"]) / S for a, b in zip(lines, lines[1:]))
+        p = pitches[len(pitches) // 4]           # tight line pitch (not the gap between items)
+        if 7 <= p <= 16:
+            font_size = round(p / 1.17 * 2) / 2
+    font_size = min(11.0, max(7.0, font_size or 9.0))
 
-    if first is None:
-        raise ValueError("Could not find point '1.' in the RFI description section.")
+    box_left_pt, box_right_pt = left / S, right / S
+    bottom = ph - box_bot / S + 0.8
+    pad = 9.6                                                  # text inset from the border
 
-    first_px = (ph - first[1]) * scale
-    below = [y for y in rules if y > first_px]
-    if not below:
-        raise ValueError("Could not find the line under the description section.")
-    bottom = ph - below[0] / scale + 0.8
+    if first is not None:
+        ln = lines[first]
+        num_ch = ln["chars"][0] if ln["chars"] else None
+        x_num = num_ch["l"] if num_ch else ln["x0"] / S
+        baseline = num_ch["b"] if num_ch else ph - ln["base"] / S
+        x_text = x_text_px / S
+        if x_text - x_num < 6:
+            x_text = x_num + 12.8
+        top = ph - ln["y0"] / S + 1.5
+        start_txt = (ln["text"] or "").strip()
+        mode = "points"
+        msg = (f"Found the points in the RFI (first one starts “{start_txt[:30]}…”)." if start_txt
+               else "Found the points in the RFI (read from the page layout).")
+    elif lines:
+        last = lines[-1]
+        x_num = min(l["x0"] for l in lines) / S
+        x_text = x_num + 12.8
+        baseline = ph - last["base"] / S - font_size * 1.145 * 1.4
+        top = ph - last["y1"] / S - 1.0
+        mode = "append"
+        msg = ("No numbered points were found in the RFI description, "
+               "so the points were added under the existing text.")
+    else:
+        x_num = box_left_pt + pad
+        x_text = x_num + 12.8
+        baseline = ph - box_top / S - 4 - font_size
+        top = ph - box_top / S - 0.5
+        mode = "empty"
+        msg = "The RFI description is empty, so the points start at the top of the box."
+
+    if baseline - bottom < font_size * 1.5:
+        raise RFILayoutError("There is no room left in the RFI description section for the points.")
+
     return {
-        "x_num": round(first[0], 1),
-        "x_text": round(first[0] + 12.8, 1),
-        "x_right": round(pw - 55, 1),
-        "first_baseline": round(first[1], 1),
-        "top": round(first[1] + 9.5, 1),
+        "x_num": round(x_num, 1),
+        "x_text": round(x_text, 1),
+        "x_right": round(box_right_pt - 13, 1),
+        "first_baseline": round(baseline, 1),
+        "top": round(top, 1),
         "bottom": round(bottom, 1),
-        "white_left": round(first[0] - 3, 1),
-        "white_right": round(pw - 42, 1),
-        "font_size": 9.0,
+        "white_left": round(box_left_pt + 0.8, 1),
+        "white_right": round(box_right_pt - 0.8, 1),
+        "font_size": font_size,
         "page_w": pw,
         "page_h": ph,
+        "mode": mode,
+        "found_by": how,
+        "message": msg,
     }
+
+
+def find_points_region(rfi_path):
+    """
+    Locate where the points go in the RFI.
+    Returns dict(x_num, x_text, x_right, first_baseline, top, bottom, white_left,
+                 white_right, font_size, page_w, page_h, mode, message).
+    mode: 'points' (existing list replaced), 'append' (no list: added under the
+    text) or 'empty' (empty box: start at its top).
+    """
+    try:
+        doc = pdfium.PdfDocument(rfi_path)
+    except Exception as e:  # noqa: BLE001
+        raise RFILayoutError(f"The RFI file could not be opened as a PDF ({e}).") from e
+    try:
+        if len(doc) == 0:
+            raise RFILayoutError("The RFI PDF has no pages.")
+        page = doc[0]
+        try:
+            tp = page.get_textpage()
+        except Exception:  # noqa: BLE001
+            tp = None
+        return _region_from_page(page, tp)
+    finally:
+        doc.close()
 
 
 def _wrap(text, size, width):

@@ -193,11 +193,13 @@ if st.session_state.get("key") != key:
             notes.extend(found)
         rfi_path = save(rfi)
         try:
-            rfi_core.find_points_region(rfi_path)
+            region = rfi_core.find_points_region(rfi_path)
         except Exception as e:  # noqa: BLE001
-            st.error(f"Could not find the numbered points in the RFI: {e}")
+            st.error(f"Could not read the RFI form: {e}  \n"
+                     "Please upload the original digital RFI PDF (page 1 must hold the "
+                     "description section).")
             st.stop()
-    st.session_state.update(key=key, notes=notes, warnings=warnings,
+    st.session_state.update(key=key, notes=notes, warnings=warnings, region=region,
                             rfi_path=rfi_path, result=None, built_key=None, generated=False,
                             original_for=None)
     # reset widget state for the new set of notes
@@ -209,6 +211,9 @@ if st.session_state.get("key") != key:
 notes = [n for n in st.session_state.notes if n["yellow"]]
 for w in st.session_state.warnings:
     st.warning(w, icon="⚠️")
+_reg = st.session_state.get("region") or {}
+if _reg.get("mode") in ("append", "empty"):
+    st.info(_reg["message"] + " Check the preview below before downloading.", icon="ℹ️")
 
 stats_row = st.container()  # filled in once the points are known
 
@@ -322,7 +327,7 @@ if st.session_state.get("built_key") != build_key:
     stem = os.path.splitext(os.path.basename(rfi_path))[0].rstrip("_")
     out = os.path.join(tmp, f"{stem}_updated.pdf")
     res_png = os.path.join(tmp, "result.png")
-    info = rfi_core.build_rfi(rfi_path, points, out)
+    info = rfi_core.build_rfi(rfi_path, points, out, region=st.session_state.get("region"))
     rfi_core.render_png(out, res_png, scale=1.6)
     if "original_png" not in st.session_state or st.session_state.get("original_for") != rfi_path:
         org_png = os.path.join(tmp, "original.png")
