@@ -256,6 +256,7 @@ def build_rfi(rfi_path, points, out_path, region=None, start_number=1):
     return {"font_size": size, "overflow": overflow, "region": reg}
 
 
+
 def render_png(pdf_path, png_path, scale=1.6):
     doc = pdfium.PdfDocument(pdf_path)
     doc[0].render(scale=scale).to_pil().save(png_path)
