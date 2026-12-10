@@ -1,0 +1,6 @@
+streamlit
+pypdf
+pypdfium2
+pillow
+reportlab
+itsdangerous
