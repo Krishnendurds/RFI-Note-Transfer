@@ -1,9 +1,9 @@
 """
 RFI Note Transfer - Streamlit app.
 
-Upload a marked-up drawing PDF (yellow comment notes) and an RFI PDF.
-The numbered points (1., 2., 3. ...) in the RFI are replaced with the yellow
-note text; everything else in the RFI stays exactly as it was.
+Upload one or more marked-up drawing PDFs (comment notes in any colour) and an
+RFI PDF. The numbered points in the RFI are replaced with the note text;
+everything else in the RFI stays exactly as it was.
 
 Run:  python -m streamlit run streamlit_app.py
 """
@@ -63,6 +63,10 @@ st.markdown("""
 .chip {border-radius:999px; padding:3px 11px; font-size:.78rem; font-weight:600;
   background:#EEF2F7; color:#33415C;}
 .chip.yellow {background:#FFE58A; color:#6B4E00;}
+.chip.other {background:#E5E7EB; color:#4B5563;}
+.swatch {display:inline-block; width:11px; height:11px; border-radius:3px; margin-right:5px;
+  vertical-align:-1px; border:1px solid rgba(0,0,0,.25);}
+.dwg-head {font-weight:700; color:#0B3954; margin:.9rem 0 .3rem 0; font-size:1.02rem;}
 .chip.query {background:#DCEBFF; color:#1F4E79;}
 .chip.extra {background:#FFE1D4; color:#A8381A;}
 
@@ -122,8 +126,8 @@ st.markdown("""
 <div class="hero">
   <span class="tag">RDS · CBD2</span>
   <h1>📄 RFI Note Transfer</h1>
-  <p>Puts the yellow notes from a marked-up drawing into the numbered points of an RFI.
-  The rest of the RFI is left exactly as it was.</p>
+  <p>Puts the notes from your marked-up drawings (any colour, one or many drawings)
+  into the numbered points of an RFI. The rest of the RFI is left exactly as it was.</p>
 </div>
 """, unsafe_allow_html=True)
 
@@ -145,7 +149,8 @@ c1, c2 = st.columns(2)
 with c1:
     with st.container(border=True, key="upcard_d"):
         st.markdown("**🗺️ Marked-up drawing PDF(s)**  \n"
-                    "<span style='color:#5B6675;font-size:.85rem'>With yellow comment notes</span>",
+                    "<span style='color:#5B6675;font-size:.85rem'>One or more drawings · "
+                    "notes in any colour · select several files at once</span>",
                     unsafe_allow_html=True)
         drawings = st.file_uploader("Drawings", type=["pdf"], accept_multiple_files=True,
                                     label_visibility="collapsed", key=f"drawings_{rnd}")
@@ -168,7 +173,7 @@ tmp = st.session_state.tmp
 
 
 def save(upload, sub=""):
-    folder = os.path.join(tmp, sub)
+    folder = os.path.join(tmp, sub) if sub else tmp
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, os.path.basename(upload.name))
     with open(path, "wb") as f:
@@ -181,15 +186,21 @@ key = tuple((d.name, d.size) for d in drawings) + ((rfi.name, rfi.size),)
 if st.session_state.get("key") != key:
     with st.spinner("Reading the drawings and the RFI…"):
         notes, warnings = [], []
-        for d in drawings:
-            p = save(d, "drawings")
+        for k, d in enumerate(drawings):
             try:
+                p = save(d, os.path.join("drawings", str(k)))
                 found = rfi_core.extract_notes(p)
             except Exception as e:  # noqa: BLE001
-                warnings.append(f"{d.name}: could not read ({e})")
+                warnings.append(f"{d.name}: could not be read ({e}). The other files are used.")
                 continue
-            if not any(n["yellow"] for n in found):
-                warnings.append(f"{d.name}: no yellow notes found.")
+            for n in found:
+                n["dwg_index"] = k
+            if not found:
+                warnings.append(f"{d.name}: no comment notes found in this drawing "
+                                "(notes must be PDF comments / callouts, not flattened into the drawing).")
+            elif not any(n["comment"] for n in found):
+                warnings.append(f"{d.name}: only short title-block text was found. "
+                                "It is listed under 'Other markups' if you need it.")
             notes.extend(found)
         rfi_path = save(rfi)
         try:
@@ -207,8 +218,9 @@ if st.session_state.get("key") != key:
         if k.startswith(("use_", "txt_", "ref_", "extra_", "del_")):
             del st.session_state[k]
 
-# only yellow notes are offered; other markups (title block text etc.) are ignored
-notes = [n for n in st.session_state.notes if n["yellow"]]
+# every note is offered (any colour); real comments are ticked, short title-block
+# style entries ('00', 'IFC SUBMISSION') are listed separately and left unticked
+notes = sorted(st.session_state.notes, key=lambda n: (not n["comment"], n.get("dwg_index", 0)))
 for w in st.session_state.warnings:
     st.warning(w, icon="⚠️")
 _reg = st.session_state.get("region") or {}
@@ -222,25 +234,50 @@ step(2, "Check the points",
      "Ticked notes become points 1, 2, 3… in the RFI, in this order. You can edit the text.")
 add_ref = st.toggle('Add a "Ref: drawing no." line under each point', value=True)
 
-points = []
-for i, n in enumerate(notes):
-    chips = [f'<span class="chip yellow">Note {i + 1}</span>']
-    chips.append(f'<span class="chip">{html.escape(str(n["drawing"]))}</span>')
+def note_card(i, n, label):
+    chips = [f'<span class="chip {"yellow" if n["comment"] else "other"}">{label}</span>']
+    sw = f'<span class="swatch" style="background:{n["colour"]}"></span>' if n["colour"] else ""
+    chips.append(f'<span class="chip">{sw}{html.escape(str(n["drawing"]))}</span>')
     chips.append(f'<span class="chip">Page {n["page"]}</span>')
     if n["query_no"]:
         chips.append(f'<span class="chip query">Query {html.escape(str(n["query_no"]))}</span>')
+    if n.get("author"):
+        chips.append(f'<span class="chip">{html.escape(n["author"])}</span>')
     with st.container(border=True, key=f"notecard_{i}"):
         a, b = st.columns([1, 14], vertical_alignment="top")
-        use = a.checkbox("Use", value=True, key=f"use_{i}")
+        use = a.checkbox("Use", value=n["comment"], key=f"use_{i}")
         b.markdown(f'<div class="note-head">{"".join(chips)}</div>', unsafe_allow_html=True)
         txt = b.text_area("Text", n["text"], key=f"txt_{i}", height=90,
                           label_visibility="collapsed", disabled=not use)
         ref = b.text_input("Ref", n["ref"], key=f"ref_{i}", disabled=not use)
         if use and txt.strip():
-            points.append(txt.strip() + (f"\nRef: {ref.strip()}" if add_ref and ref.strip() else ""))
+            return txt.strip() + (f"\nRef: {ref.strip()}" if add_ref and ref.strip() else "")
+    return None
+
+
+points = []
+comments = [(i, n) for i, n in enumerate(notes) if n["comment"]]
+others = [(i, n) for i, n in enumerate(notes) if not n["comment"]]
+multi = len({n.get("dwg_index", 0) for _, n in comments}) > 1
+last_dwg = None
+for k, (i, n) in enumerate(comments):
+    if multi and n.get("dwg_index") != last_dwg:
+        st.markdown(f'<div class="dwg-head">🗺️ {html.escape(n["drawing"])}</div>',
+                    unsafe_allow_html=True)
+        last_dwg = n.get("dwg_index")
+    p = note_card(i, n, f"Note {k + 1}")
+    if p:
+        points.append(p)
+if others:
+    with st.expander(f"Other markups ({len(others)}): short title-block text, not ticked. "
+                     "Open to use any of them."):
+        for i, n in others:
+            p = note_card(i, n, "Other")
+            if p:
+                points.append(p)
 
 if not notes:
-    st.warning("No yellow notes were found in the drawing. You can still type points below.")
+    st.warning("No comment notes were found in the drawing(s). You can still type points below.")
 
 # ---- extra points: user can add as many as needed
 st.session_state.setdefault("extra_ids", [])
@@ -308,7 +345,7 @@ with st.sidebar:
 # ------------------------------------------------------------------ build (automatic)
 s1, s2, s3, s4 = stats_row.columns(4)
 stat(s1, len(drawings), "Drawings", 1)
-stat(s2, len(notes), "Yellow notes", 2)
+stat(s2, len(comments), "Notes found", 2)
 stat(s3, n_extra, "Extra points", 3)
 stat(s4, len(points), "Points in RFI", 4)
 
@@ -327,15 +364,19 @@ if st.session_state.get("built_key") != build_key:
     stem = os.path.splitext(os.path.basename(rfi_path))[0].rstrip("_")
     out = os.path.join(tmp, f"{stem}_updated.pdf")
     res_png = os.path.join(tmp, "result.png")
-    info = rfi_core.build_rfi(rfi_path, points, out, region=st.session_state.get("region"))
-    rfi_core.render_png(out, res_png, scale=1.6)
-    if "original_png" not in st.session_state or st.session_state.get("original_for") != rfi_path:
-        org_png = os.path.join(tmp, "original.png")
-        rfi_core.render_png(rfi_path, org_png, scale=1.6)
-        with open(org_png, "rb") as f:
-            st.session_state.update(original_png=f.read(), original_for=rfi_path)
-    with open(out, "rb") as f, open(res_png, "rb") as g:
-        st.session_state.result = (os.path.basename(out), f.read(), g.read(), info)
+    try:
+        info = rfi_core.build_rfi(rfi_path, points, out, region=st.session_state.get("region"))
+        rfi_core.render_png(out, res_png, scale=1.6)
+        if "original_png" not in st.session_state or st.session_state.get("original_for") != rfi_path:
+            org_png = os.path.join(tmp, "original.png")
+            rfi_core.render_png(rfi_path, org_png, scale=1.6)
+            with open(org_png, "rb") as f:
+                st.session_state.update(original_png=f.read(), original_for=rfi_path)
+        with open(out, "rb") as f, open(res_png, "rb") as g:
+            st.session_state.result = (os.path.basename(out), f.read(), g.read(), info)
+    except Exception as e:  # noqa: BLE001
+        st.error(f"The RFI could not be written: {e}")
+        st.stop()
     st.session_state.built_key = build_key
 
 name, data, result_png, info = st.session_state.result
@@ -343,7 +384,7 @@ n = len(points)
 if info["overflow"]:
     cls, big, small = "bad", "🚫 The points do not fit in the RFI", \
         "Please shorten or remove some points. The download below is incomplete."
-elif info["font_size"] < 9:
+elif info["font_size"] < info["region"]["font_size"]:
     cls, big, small = "warn", f"✅ {n} point(s) ready, font reduced to {info['font_size']}pt", \
         "The text was made smaller so that every point fits."
 else:

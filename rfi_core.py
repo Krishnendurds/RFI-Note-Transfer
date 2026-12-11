@@ -3,6 +3,7 @@ Core engine: pull yellow notes out of marked-up drawings and write them into
 the numbered points of an RDS RFI form (RDS-CBD2-RFI-xxxx style).
 """
 import ctypes
+import html
 import io
 import os
 import re
@@ -39,8 +40,57 @@ def _is_yellow(rgb):
     return bool(rgb) and len(rgb) == 3 and rgb[0] > 0.8 and rgb[1] > 0.75 and rgb[2] < 0.6
 
 
+def _hex(rgb):
+    """PDF colour (gray / RGB / CMYK, 0..1) -> '#rrggbb', or '' if none."""
+    try:
+        v = [min(1.0, max(0.0, float(x))) for x in rgb or []]
+    except Exception:  # noqa: BLE001
+        return ""
+    if len(v) == 1:
+        v = v * 3
+    elif len(v) == 4:
+        c, m, y, k = v
+        v = [(1 - c) * (1 - k), (1 - m) * (1 - k), (1 - y) * (1 - k)]
+    if len(v) != 3:
+        return ""
+    return "#" + "".join(f"{round(x * 255):02x}" for x in v)
+
+
+def _da_colour(da):
+    """Text colour from a FreeText /DA string, e.g. '.098 .463 .824 rg /F1 12 Tf'."""
+    m = re.search(r"([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+rg", str(da or ""))
+    return [float(g) for g in m.groups()] if m else None
+
+
+def _text_of(value):
+    """A PDF text value (str / bytes / text-string object) as plain str."""
+    if value is None:
+        return ""
+    try:
+        if isinstance(value, bytes):
+            for enc in ("utf-16", "utf-8", "latin-1"):
+                try:
+                    return value.decode(enc)
+                except Exception:  # noqa: BLE001
+                    continue
+        return str(value)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _rich_to_plain(rc):
+    """Acrobat rich text (/RC, XHTML) -> plain text."""
+    rc = _text_of(rc)
+    if not rc:
+        return ""
+    rc = re.sub(r"<\?xml[^>]*\?>", "", rc)
+    rc = re.sub(r"<\s*(br|/p|/div)\b[^>]*>", "\n", rc, flags=re.I)
+    rc = re.sub(r"<[^>]+>", "", rc)
+    return html.unescape(rc)
+
+
 def _clean(text):
-    text = (text or "").replace("\r", "\n")
+    text = _text_of(text).replace("\r", "\n")
     text = re.sub(r"[ \t]*\n[ \t]*", " ", text)
     return re.sub(r"\s{2,}", " ", text).strip()
 
@@ -61,45 +111,98 @@ def drawing_number(pdf_path):
             return m.group(0)
         if stem in text:
             return stem
-    except Exception:
+        # file names often carry extras ("A13.304_L04 PW_RFI"): try shorter leading parts
+        parts = re.split(r"(?=[_ ])", stem)
+        for k in range(len(parts) - 1, 0, -1):
+            cand = "".join(parts[:k]).strip(" _")
+            if len(cand) >= 4 and re.search(r"\d", cand) and cand in text:
+                m = re.search(re.escape(cand) + r"-\d{2}\b", text)
+                return m.group(0) if m else cand
+    except Exception:  # noqa: BLE001
         pass
     return stem
 
 
+SKIP_SUBTYPES = {"/Popup", "/Link", "/Widget", "/PrinterMark", "/TrapNet", "/Watermark",
+                 "/3D", "/RichMedia", "/Screen", "/Movie", "/Sound", "/FileAttachment"}
+
+
+def _open_pdf(pdf_path):
+    """PdfReader that also opens files protected with an empty (owner-only) password."""
+    reader = PdfReader(pdf_path, strict=False)
+    if reader.is_encrypted:
+        try:
+            ok = reader.decrypt("")
+        except Exception as e:  # noqa: BLE001
+            raise ValueError(f"the PDF is password-protected ({e})") from e
+        if not ok:
+            raise ValueError("the PDF is password-protected - please upload an unprotected copy")
+    return reader
+
+
+def _is_comment(sub, text, callout, qnum):
+    """True for a real review note; False for short title-block style entries ('00', 'IFC SUBMISSION')."""
+    if qnum is not None or callout or sub == "/Text":
+        return True
+    return len(re.findall(r"[A-Za-z0-9]+", text)) >= 4
+
+
 def extract_notes(pdf_path):
-    """Return the comment notes on a drawing. Yellow ones are flagged 'yellow': True."""
-    reader = PdfReader(pdf_path)
+    """
+    Return the markup notes of a drawing, in any colour.
+    Each note: drawing, ref, page, type, author, colour ('#rrggbb'), comment (True for a
+    real review note, False for short title-block style entries), query_no, text, raw.
+    """
+    reader = _open_pdf(pdf_path)
     ref = drawing_number(pdf_path)
     notes = []
     for pno, page in enumerate(reader.pages):
-        for a in page.get("/Annots") or []:
-            a = a.get_object()
-            sub = a.get("/Subtype")
-            if sub in ("/Popup", "/Link", "/Widget"):
+        try:
+            annots = page.get("/Annots") or []
+            annots = annots.get_object() if hasattr(annots, "get_object") else annots
+        except Exception:  # noqa: BLE001
+            continue
+        for a in annots or []:
+            try:
+                a = a.get_object()
+                if not hasattr(a, "get"):
+                    continue
+                sub = str(a.get("/Subtype") or "")
+                if sub in SKIP_SUBTYPES:
+                    continue
+                text = _clean(a.get("/Contents"))
+                if not text:
+                    text = _clean(_rich_to_plain(a.get("/RC")))
+                if not text or not re.search(r"[A-Za-z0-9]", text):
+                    continue
+                callout = a.get("/IT") == "/FreeTextCallout"
+                colour = (_num_list(a.get("/C")) or _num_list(a.get("/IC"))
+                          or _da_colour(a.get("/DA")) or [])
+                rect = _num_list(a.get("/Rect")) or [0, 0, 0, 0]
+                m = QUERY_RE.match(text)
+                qnum = int(m.group(1)) if m else None
+                body = text[m.end():].strip() if m else text
+                if not body:
+                    body = text
+                reply = "/IRT" in a
+                notes.append({
+                    "drawing": os.path.basename(pdf_path),
+                    "ref": ref,
+                    "page": pno + 1,
+                    "type": ("Reply" if reply else sub.lstrip("/") or "Note")
+                            + (" (callout)" if callout else ""),
+                    "author": _clean(a.get("/T")),
+                    "colour": _hex(colour),
+                    "yellow": _is_yellow(colour),
+                    "comment": (not reply) and _is_comment(sub, text, callout, qnum),
+                    "query_no": qnum,
+                    "text": body,
+                    "raw": text,
+                    "_top": -(rect[3] if len(rect) > 3 else 0),
+                    "_left": rect[0] if rect else 0,
+                })
+            except Exception:  # noqa: BLE001 - one broken markup must not stop the rest
                 continue
-            text = _clean(a.get("/Contents"))
-            if not text:
-                continue
-            colour = _num_list(a.get("/C")) or []
-            fill = _num_list(a.get("/IC")) or []
-            yellow = _is_yellow(colour) or _is_yellow(fill)
-            rect = _num_list(a.get("/Rect")) or [0, 0, 0, 0]
-            m = QUERY_RE.match(text)
-            qnum = int(m.group(1)) if m else None
-            body = text[m.end():].strip() if m else text
-            notes.append({
-                "drawing": os.path.basename(pdf_path),
-                "ref": ref,
-                "page": pno + 1,
-                "type": str(sub).lstrip("/") + (" (callout)" if a.get("/IT") == "/FreeTextCallout" else ""),
-                "author": _clean(a.get("/T")),
-                "yellow": yellow,
-                "query_no": qnum,
-                "text": body,
-                "raw": text,
-                "_top": -rect[3],
-                "_left": rect[0],
-            })
     notes.sort(key=lambda n: (n["query_no"] is None, n["query_no"] or 0, n["page"], n["_top"], n["_left"]))
     for n in notes:
         n.pop("_top"), n.pop("_left")
@@ -581,7 +684,7 @@ def build_rfi(rfi_path, points, out_path, region=None, start_number=1):
     c.save()
     buf.seek(0)
 
-    reader = PdfReader(rfi_path)
+    reader = _open_pdf(rfi_path)
     overlay = PdfReader(buf).pages[0]
     writer = PdfWriter()
     writer.append(reader)
