@@ -7,6 +7,8 @@ import html
 import io
 import os
 import re
+import threading
+from functools import wraps
 
 import pypdfium2 as pdfium
 from pypdf import PdfReader, PdfWriter
@@ -95,17 +97,35 @@ def _clean(text):
     return re.sub(r"\s{2,}", " ", text).strip()
 
 
+# PDFium is not thread-safe, and Streamlit runs every browser session in its own
+# thread. Two sessions inside PDFium at once crash the whole server process
+# ("Trace/breakpoint trap"), so every function that opens a PDF with pypdfium2
+# runs under this one lock.
+_PDFIUM_LOCK = threading.RLock()
+
+
+def _pdfium_locked(fn):
+    @wraps(fn)
+    def inner(*a, **kw):
+        with _PDFIUM_LOCK:
+            return fn(*a, **kw)
+    return inner
+
+
 QUERY_RE = re.compile(r"^\s*(?:query|q|comment|note|rfi)?\s*(?:no\.?\s*)?(\d+)\s*[:.)\-]\s*", re.I)
 
 
+@_pdfium_locked
 def drawing_number(pdf_path):
     """Best guess at the drawing/sheet number (e.g. 2158-P2-RAM-DRG-POD-STR-6043-00)."""
     stem = os.path.splitext(os.path.basename(pdf_path))[0]
     stem = re.sub(r"[_ ]+$", "", stem)
     try:
         doc = pdfium.PdfDocument(pdf_path)
-        text = doc[0].get_textpage().get_text_range()
-        doc.close()
+        try:
+            text = doc[0].get_textpage().get_text_range()
+        finally:
+            doc.close()
         m = re.search(re.escape(stem) + r"-\d{2}\b", text)
         if m:
             return m.group(0)
@@ -593,6 +613,7 @@ def _region_from_page(page, tp):
     }
 
 
+@_pdfium_locked
 def find_points_region(rfi_path):
     """
     Locate where the points go in the RFI.
@@ -771,6 +792,7 @@ def _field_from_label(lab, chars, ink, ph, pw):
     }
 
 
+@_pdfium_locked
 def find_header_fields(rfi_path):
     """
     Find the Submittal Date, Reference No. and Subject cells of the RFI.
@@ -925,7 +947,10 @@ def build_rfi(rfi_path, points, out_path, region=None, start_number=1, fields=No
 
 
 
+@_pdfium_locked
 def render_png(pdf_path, png_path, scale=1.6):
     doc = pdfium.PdfDocument(pdf_path)
-    doc[0].render(scale=scale).to_pil().save(png_path)
-    doc.close()
+    try:
+        doc[0].render(scale=scale).to_pil().save(png_path)
+    finally:
+        doc.close()
