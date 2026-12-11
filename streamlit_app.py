@@ -282,6 +282,7 @@ with st.container(border=True, key="detailscard"):
     d2.button("📅 Today", on_click=_set_today, width="stretch",
               disabled=not (field_info.get("date") and field_info["date"]["readable"]))
     field_input(d3, "ref", "Reference No.")
+    field_input(st, "project", "Project")
     field_input(st, "subject", "Subject", area=True)
 changed_fields = {k: v for k, v in new_fields.items()
                   if " ".join(v.split()) != " ".join(field_info[k]["value"].split())}
@@ -450,7 +451,8 @@ else:
     cls, big, small = "", f"✅ {n} point(s) ready in the RFI", \
         "Every ticked note and extra point is in the document below."
 if info.get("fields_changed"):
-    names = {"date": "Submittal Date", "ref": "Reference No.", "subject": "Subject"}
+    names = {"date": "Submittal Date", "ref": "Reference No.", "subject": "Subject",
+             "project": "Project"}
     small += " Updated: " + ", ".join(names[k] for k in info["fields_changed"]) + "."
 st.markdown(f'<div class="ready {cls}"><div class="big">{big}</div>'
             f'<div class="small">{html.escape(name)}</div><div class="small">{small}</div></div>',

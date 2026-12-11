@@ -651,7 +651,11 @@ FIELD_LABELS = {
     "ref": ("Reference No.", ["REFERENCE NO", "REFERENCE NUMBER", "REF. NO", "REF NO",
                               "RFI NO", "RFI NUMBER", "RFI REF"]),
     "subject": ("Subject", ["SUBJECT", "RFI TITLE"]),
+    "project": ("Project", ["PROJECT NAME", "PROJECT TITLE", "NAME OF PROJECT", "PROJECT"]),
 }
+# labels that are ordinary words: only accepted as "Label:" or at the start of a line,
+# so "...the project team..." inside a sentence is never taken for the label
+STRICT_LABELS = {"project"}
 
 
 def _text_rows(chars):
@@ -682,16 +686,55 @@ def _text_rows(chars):
     return out
 
 
-def _find_label(rows, ink, ph, words_list):
+def _label_in_content_order(tp, chars, ink, ph, words, strict):
+    """
+    Second way to find a label: search the text in content order. Needed when a hidden
+    copy of other text sits on the same line and mixes in when read by position.
+    """
+    S = SCALE
+    hits = []
+    s = tp.search(words, match_case=False)
+    while (r := s.get_next()):
+        i0, cnt = r
+        cs = [chars[j] for j in range(i0, min(i0 + cnt, len(chars))) if chars[j]["c"].strip()]
+        if not cs:
+            continue
+        before = chars[i0 - 1]["c"] if i0 > 0 else ""
+        j = i0 + cnt
+        while j < len(chars) and chars[j]["c"] in (" ", "\u00a0"):
+            j += 1
+        after = chars[j]["c"] if j < len(chars) else ""
+        if before.isalpha() or (after.isalpha() and j == i0 + cnt):
+            continue                                  # part of a longer word
+        line_start = i0 == 0 or before in ("\r", "\n") or abs(chars[i0 - 1]["oy"] - cs[0]["oy"]) > 1
+        if strict and after != ":" and not line_start:
+            continue
+        if not all(ink.ink_in(int(c["l"] * S), int((ph - c["t"]) * S), int(c["r"] * S),
+                              int((ph - c["b"]) * S)) for c in cs):
+            continue
+        r_edge = max(c["r"] for c in cs)
+        if after in ":." and j < len(chars):
+            r_edge = max(r_edge, chars[j]["r"])
+        hits.append((min(c["l"] for c in cs), min(c["b"] for c in cs), r_edge, max(c["t"] for c in cs)))
+    return max(hits, key=lambda h: h[3]) if hits else None
+
+
+def _find_label(rows, ink, ph, words_list, strict=False, tp=None, chars=None):
     """Box (l, b, r, t in pt) of the topmost VISIBLE occurrence of a label, incl. ' : .' after it."""
     S = SCALE
     for words in words_list:
+        if tp is not None and chars:
+            got = _label_in_content_order(tp, chars, ink, ph, words, strict)
+        else:
+            got = None
         # letters may be split by stray spaces in the text layer: allow one between any two
         body = r"\s*".join(r"\s?".join(re.escape(ch) for ch in w) for w in words.split())
         pat = re.compile(r"(?<![A-Za-z])" + body + r"(?![A-Za-z])\s*[.:#]?\s*[:.]?", re.I)
         hits = []
         for txt, owners in rows:
             for m in pat.finditer(txt):
+                if strict and ":" not in m.group(0) and txt[:m.start()].strip():
+                    continue
                 cs = [c for c in owners[m.start():m.end()] if c is not None]
                 if not cs:
                     continue
@@ -700,8 +743,11 @@ def _find_label(rows, ink, ph, words_list):
                     continue
                 hits.append((min(c["l"] for c in cs), min(c["b"] for c in cs),
                              max(c["r"] for c in cs), max(c["t"] for c in cs)))
-        if hits:
-            return max(hits, key=lambda h: h[3])             # topmost on the page
+        if hits and got:
+            top = max(hits, key=lambda h: h[3])
+            return top if top[3] >= got[3] else got         # topmost on the page
+        if hits or got:
+            return max(hits, key=lambda h: h[3]) if hits else got
     return None
 
 
@@ -815,7 +861,8 @@ def find_header_fields(rfi_path):
         rows = _text_rows(chars)
         for key, (label, words) in FIELD_LABELS.items():
             try:
-                lab = _find_label(rows, ink, ph, words)
+                lab = _find_label(rows, ink, ph, words, strict=key in STRICT_LABELS,
+                                  tp=tp, chars=chars)
                 f = _field_from_label(lab, chars, ink, ph, pw) if lab else None
             except Exception:  # noqa: BLE001 - a field we cannot read is simply not offered
                 f = None
