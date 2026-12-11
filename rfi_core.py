@@ -618,6 +618,223 @@ def find_points_region(rfi_path):
         doc.close()
 
 
+# ---------------------------------------------------------------- RFI header fields
+# Submittal date, reference number and subject: each value sits in a table cell
+# next to its label. We find the visible label, the cell beside it (from the
+# table lines on the rendered page) and the text currently in that cell.
+
+FIELD_LABELS = {
+    "date": ("Submittal Date", ["SUBMITTAL DATE", "SUBMISSION DATE", "DATE OF SUBMISSION",
+                                "DATE SUBMITTED", "DATE OF SUBMITTAL", "RFI DATE", "ISSUE DATE",
+                                "DATE OF ISSUE"]),
+    "ref": ("Reference No.", ["REFERENCE NO", "REFERENCE NUMBER", "REF. NO", "REF NO",
+                              "RFI NO", "RFI NUMBER", "RFI REF"]),
+    "subject": ("Subject", ["SUBJECT", "RFI TITLE"]),
+}
+
+
+def _text_rows(chars):
+    """
+    The text layer regrouped into rows of characters by baseline, left to right, with
+    stacked duplicates (the same letter drawn twice at the same spot) removed.
+    Returns [(string, [char or None per string position])].
+    """
+    rows = {}
+    for c in chars:
+        if not c["c"].strip() or c["r"] <= c["l"]:
+            continue
+        rows.setdefault(round(c["oy"] * 2) / 2, []).append(c)
+    out = []
+    for cs in rows.values():
+        cs.sort(key=lambda c: (c["l"], c["i"]))
+        txt, owners, prev = "", [], None
+        for c in cs:
+            if prev is not None and c["c"] == prev["c"] and abs(c["l"] - prev["l"]) < 0.6:
+                continue                                    # stacked duplicate
+            if prev is not None and c["l"] - prev["r"] > 0.17 * (prev["fs"] or 9.0):
+                txt += " "
+                owners.append(None)
+            txt += c["c"]
+            owners.append(c)
+            prev = c
+        out.append((txt, owners))
+    return out
+
+
+def _find_label(rows, ink, ph, words_list):
+    """Box (l, b, r, t in pt) of the topmost VISIBLE occurrence of a label, incl. ' : .' after it."""
+    S = SCALE
+    for words in words_list:
+        # letters may be split by stray spaces in the text layer: allow one between any two
+        body = r"\s*".join(r"\s?".join(re.escape(ch) for ch in w) for w in words.split())
+        pat = re.compile(r"(?<![A-Za-z])" + body + r"(?![A-Za-z])\s*[.:#]?\s*[:.]?", re.I)
+        hits = []
+        for txt, owners in rows:
+            for m in pat.finditer(txt):
+                cs = [c for c in owners[m.start():m.end()] if c is not None]
+                if not cs:
+                    continue
+                if not all(ink.ink_in(int(c["l"] * S), int((ph - c["t"]) * S), int(c["r"] * S),
+                                      int((ph - c["b"]) * S)) for c in cs):
+                    continue
+                hits.append((min(c["l"] for c in cs), min(c["b"] for c in cs),
+                             max(c["r"] for c in cs), max(c["t"] for c in cs)))
+        if hits:
+            return max(hits, key=lambda h: h[3])             # topmost on the page
+    return None
+
+
+def _field_from_label(lab, chars, ink, ph, pw):
+    S, px, W, H = SCALE, ink.px, ink.W, ink.H
+    lx0, lx1 = int(lab[0] * S), int(lab[2] * S)
+    ly0, ly1 = int((ph - lab[3]) * S), int((ph - lab[1]) * S)
+    ya, yb = max(0, ly0), min(H - 1, ly1)
+    # a cell border runs well above and below the text; letter stems (1 l / |) do not
+    rows = range(max(0, ya - int(2.5 * S)), min(H - 1, yb + int(2.5 * S)) + 1)
+
+    def vline(x):
+        return sum(1 for y in rows if px[x, y] < INK) >= 0.9 * len(rows)
+
+    # left edge of the value: after the cell border / shaded label cell, or just after the label
+    x = lx1 + 1
+    limit = min(W - 1, lx1 + int(60 * S))
+    while x < limit and not vline(x):
+        x += 1
+    if x < limit:
+        while x < W - 1 and vline(x):
+            x += 1                                  # step over the rule / grey label cell
+        vx0 = x
+    else:
+        vx0 = lx1 + int(2 * S)
+    # right edge: next vertical rule (or the page border area)
+    x = vx0 + int(4 * S)
+    while x < W - 1 and not vline(x):
+        x += 1
+    vx1 = x - 1 if x < W - 1 else int(W * 0.95)
+    if vx1 - vx0 < 15 * S:
+        return None
+
+    # top / bottom: horizontal rules across the value cell
+    xs = range(vx0, vx1, 2)
+
+    def hline(y):
+        return sum(1 for xx in xs if px[xx, y] < INK) >= 0.9 * len(xs)
+
+    y = ya
+    while y > 0 and not hline(y):
+        y -= 1
+    top = y + 1
+    while top < ya and hline(top):
+        top += 1
+    y = yb
+    while y < H - 1 and not hline(y):
+        y += 1
+    bot = y - 1
+    if bot - top < 6 * S or bot - top > 80 * S:     # no sensible cell: use the label's line
+        top, bot = ya - int(3 * S), yb + int(3 * S)
+
+    # current text inside the cell
+    ix0, ix1 = vx0 + 2, vx1 - 2
+    rowink = [sum(1 for xx in range(ix0, ix1) if px[xx, yy] < INK) for yy in range(top + 1, bot)]
+    lines = []
+    for a, b in _runs([c > 0 for c in rowink]):
+        y0, y1 = top + 1 + a, top + 1 + b
+        if y1 - y0 < 2 * S:
+            continue
+        cols = [xx for xx in range(ix0, ix1) if any(px[xx, yy] < INK for yy in range(y0, y1 + 1))]
+        if y1 - y0 < 4 * S and cols[-1] - cols[0] > 0.9 * (ix1 - ix0):
+            continue
+        counts = rowink[a:b + 1]
+        peak = max(counts)
+        base = y0 + max(i for i, c in enumerate(counts) if c >= 0.35 * peak)
+        ln = {"y0": y0, "y1": y1, "base": base, "x0": cols[0], "x1": cols[-1]}
+        ln["text"], ln["chars"] = _line_text(ln, chars, ink, ph, ix0, ix1)
+        lines.append(ln)
+
+    texts = [ln["text"].strip() for ln in lines if ln["text"].strip()]
+    sizes = sorted(c["fs"] for ln in lines for c in ln["chars"] if 5 <= c["fs"] <= 20)
+    size = sizes[len(sizes) // 2] if sizes else 9.0
+    if lines:
+        first = lines[0]
+        fx = first["chars"][0]["l"] if first["chars"] else first["x0"] / S
+        fbase = first["chars"][0]["oy"] if first["chars"] else ph - first["base"] / S
+    else:
+        fx = vx0 / S + 3
+        fbase = None
+    return {
+        "value": " ".join(texts),
+        "readable": bool(texts) or not lines,       # False: text is there but only as an image
+        "box": (vx0 / S + 0.8, ph - bot / S + 0.8, vx1 / S - 0.8, ph - top / S - 0.8),  # l, b, r, t
+        "x": round(max(fx, vx0 / S + 0.8), 1),
+        "baseline": round(fbase, 1) if fbase is not None else None,
+        "font_size": float(size),
+    }
+
+
+def find_header_fields(rfi_path):
+    """
+    Find the Submittal Date, Reference No. and Subject cells of the RFI.
+    Returns {key: field or None}; field = dict(label, value, readable, box, x, baseline, font_size).
+    """
+    out = {k: None for k in FIELD_LABELS}
+    try:
+        doc = pdfium.PdfDocument(rfi_path)
+    except Exception:  # noqa: BLE001
+        return out
+    try:
+        page = doc[0]
+        pw, ph = page.get_size()
+        tp = page.get_textpage()
+        chars = _all_chars(tp)
+        if not chars:                         # scanned RFI: no text to read or replace
+            return {k: {"label": lab, "value": "", "readable": False}
+                    for k, (lab, _w) in FIELD_LABELS.items()}
+        ink = _Ink(page.render(scale=SCALE).to_pil().convert("L"))
+        rows = _text_rows(chars)
+        for key, (label, words) in FIELD_LABELS.items():
+            try:
+                lab = _find_label(rows, ink, ph, words)
+                f = _field_from_label(lab, chars, ink, ph, pw) if lab else None
+            except Exception:  # noqa: BLE001 - a field we cannot read is simply not offered
+                f = None
+            if f:
+                f["label"] = label
+                out[key] = f
+        return out
+    finally:
+        doc.close()
+
+
+def _draw_field(c, f, text):
+    """Blank a header cell and write `text` in it (wrapped and shrunk to fit)."""
+    l, b, r, t = f["box"]
+    c.setFillColor(white)
+    c.rect(l, b, r - l, t - b, stroke=0, fill=1)
+    text = " ".join(str(text).split())
+    if not text:
+        return
+    width = r - f["x"] - 2
+    height = t - b
+    size = f["font_size"]
+    while True:
+        lines = _wrap(text, size, width)
+        lead = size * 1.15
+        if len(lines) * lead <= height - 1 or size <= 5:
+            break
+        size = round(size - 0.25, 2)
+    block = (len(lines) - 1) * lead
+    base = f["baseline"]
+    if base is None or base - block < b + size * 0.25:
+        # centre the block vertically in the cell
+        base = (t + b) / 2 + block / 2 - size * 0.35
+    base = min(base, t - size * 0.8)
+    c.setFillColor(black)
+    c.setFont(FONT, size)
+    for ln in lines:
+        c.drawString(f["x"], base, ln)
+        base -= lead
+
+
 def _wrap(text, size, width):
     lines = []
     for para in text.split("\n"):
@@ -650,10 +867,12 @@ def _layout(points, reg, size):
     return blocks, lead, gap, height
 
 
-def build_rfi(rfi_path, points, out_path, region=None, start_number=1):
+def build_rfi(rfi_path, points, out_path, region=None, start_number=1, fields=None, field_info=None):
     """
     Replace the numbered points of the RFI with `points` (list of strings; a point may
     contain '\n' for its own lines, e.g. a 'Ref:' line). Returns info dict.
+    fields: {key: new text} for header cells to change ('date', 'ref', 'subject');
+    field_info: the result of find_header_fields (looked up if not given).
     """
     reg = region or find_points_region(rfi_path)
     avail = reg["first_baseline"] - reg["bottom"] + reg["font_size"] * 0.25
@@ -681,6 +900,15 @@ def build_rfi(rfi_path, points, out_path, region=None, start_number=1):
             c.drawString(reg["x_text"], y, ln)
             y -= lead
         y -= gap
+    changed = []
+    if fields:
+        field_info = field_info or find_header_fields(rfi_path)
+        for key, text in fields.items():
+            f = field_info.get(key)
+            if f is None or text is None or " ".join(str(text).split()) == " ".join(f["value"].split()):
+                continue
+            _draw_field(c, f, text)
+            changed.append(key)
     c.save()
     buf.seek(0)
 
@@ -693,7 +921,7 @@ def build_rfi(rfi_path, points, out_path, region=None, start_number=1):
         writer.add_metadata({k: v for k, v in reader.metadata.items() if isinstance(v, str)})
     with open(out_path, "wb") as f:
         writer.write(f)
-    return {"font_size": size, "overflow": overflow, "region": reg}
+    return {"font_size": size, "overflow": overflow, "region": reg, "fields_changed": changed}
 
 
 

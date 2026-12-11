@@ -7,8 +7,10 @@ everything else in the RFI stays exactly as it was.
 
 Run:  python -m streamlit run streamlit_app.py
 """
+import datetime
 import html
 import os
+import re
 import tempfile
 
 import streamlit as st
@@ -66,6 +68,8 @@ st.markdown("""
 .chip.other {background:#E5E7EB; color:#4B5563;}
 .swatch {display:inline-block; width:11px; height:11px; border-radius:3px; margin-right:5px;
   vertical-align:-1px; border:1px solid rgba(0,0,0,.25);}
+[class*="st-key-detailscard"] {background:#fff; border-radius:14px;
+  box-shadow: 0 3px 12px rgba(40,40,90,.06); border-left: 6px solid #1D6A96 !important;}
 .dwg-head {font-weight:700; color:#0B3954; margin:.9rem 0 .3rem 0; font-size:1.02rem;}
 .chip.query {background:#DCEBFF; color:#1F4E79;}
 .chip.extra {background:#FFE1D4; color:#A8381A;}
@@ -210,12 +214,17 @@ if st.session_state.get("key") != key:
                      "Please upload the original digital RFI PDF (page 1 must hold the "
                      "description section).")
             st.stop()
+        try:
+            field_info = rfi_core.find_header_fields(rfi_path)
+        except Exception:  # noqa: BLE001 - the details are optional
+            field_info = {}
     st.session_state.update(key=key, notes=notes, warnings=warnings, region=region,
+                            field_info=field_info,
                             rfi_path=rfi_path, result=None, built_key=None, generated=False,
                             original_for=None)
     # reset widget state for the new set of notes
     for k in list(st.session_state.keys()):
-        if k.startswith(("use_", "txt_", "ref_", "extra_", "del_")):
+        if k.startswith(("use_", "txt_", "ref_", "extra_", "del_", "fld_")):
             del st.session_state[k]
 
 # every note is offered (any colour); real comments are ticked, short title-block
@@ -228,6 +237,54 @@ if _reg.get("mode") in ("append", "empty"):
     st.info(_reg["message"] + " Check the preview below before downloading.", icon="ℹ️")
 
 stats_row = st.container()  # filled in once the points are known
+
+# ------------------------------------------------------------------ RFI details
+field_info = st.session_state.get("field_info") or {}
+
+
+def _today_like(sample):
+    """Today's date written the same way as the date already in the RFI."""
+    m = re.fullmatch(r"\s*(\d{1,2})([-/.])(\d{1,2})\2(\d{2,4})\s*", sample or "")
+    sep = m.group(2) if m else "-"
+    year = "%Y" if not m or len(m.group(4)) == 4 else "%y"
+    return datetime.date.today().strftime(f"%d{sep}%m{sep}{year}")
+
+
+def _set_today():
+    f = field_info.get("date")
+    st.session_state["fld_date"] = _today_like(f["value"] if f else "")
+
+
+new_fields = {}
+with st.container(border=True, key="detailscard"):
+    st.markdown("**📋 RFI details**  \n<span style='color:#5B6675;font-size:.85rem'>"
+                "Read from the RFI. Change any of them before generating; "
+                "fields you leave as they are stay untouched.</span>", unsafe_allow_html=True)
+
+    def field_input(col, key, label, area=False):
+        f = field_info.get(key)
+        if not f:
+            col.text_input(label, value="", disabled=True, key=f"fld_{key}_na",
+                           placeholder="Not found in this RFI form")
+            return
+        if not f["readable"]:
+            col.text_input(label, value="", disabled=True, key=f"fld_{key}_na",
+                           placeholder="This RFI is a scan - the text cannot be changed")
+            return
+        st.session_state.setdefault(f"fld_{key}", f["value"])
+        if area:
+            new_fields[key] = col.text_area(label, key=f"fld_{key}", height=68)
+        else:
+            new_fields[key] = col.text_input(label, key=f"fld_{key}")
+
+    d1, d2, d3 = st.columns([3, 1, 4], vertical_alignment="bottom")
+    field_input(d1, "date", "Submittal Date")
+    d2.button("📅 Today", on_click=_set_today, width="stretch",
+              disabled=not (field_info.get("date") and field_info["date"]["readable"]))
+    field_input(d3, "ref", "Reference No.")
+    field_input(st, "subject", "Subject", area=True)
+changed_fields = {k: v for k, v in new_fields.items()
+                  if " ".join(v.split()) != " ".join(field_info[k]["value"].split())}
 
 # ------------------------------------------------------------------ review
 step(2, "Check the points",
@@ -359,13 +416,15 @@ if not points:
     st.stop()
 
 rfi_path = st.session_state.rfi_path
-build_key = (rfi_path, tuple(points))
+build_key = (rfi_path, tuple(points), tuple(sorted(changed_fields.items())))
 if st.session_state.get("built_key") != build_key:
     stem = os.path.splitext(os.path.basename(rfi_path))[0].rstrip("_")
-    out = os.path.join(tmp, f"{stem}_updated.pdf")
+    new_ref = re.sub(r'[\\/:*?"<>|]+', "-", changed_fields.get("ref", "")).strip(" .-")
+    out = os.path.join(tmp, f"{new_ref}.pdf" if new_ref else f"{stem}_updated.pdf")
     res_png = os.path.join(tmp, "result.png")
     try:
-        info = rfi_core.build_rfi(rfi_path, points, out, region=st.session_state.get("region"))
+        info = rfi_core.build_rfi(rfi_path, points, out, region=st.session_state.get("region"),
+                                  fields=changed_fields, field_info=field_info)
         rfi_core.render_png(out, res_png, scale=1.6)
         if "original_png" not in st.session_state or st.session_state.get("original_for") != rfi_path:
             org_png = os.path.join(tmp, "original.png")
@@ -390,6 +449,9 @@ elif info["font_size"] < info["region"]["font_size"]:
 else:
     cls, big, small = "", f"✅ {n} point(s) ready in the RFI", \
         "Every ticked note and extra point is in the document below."
+if info.get("fields_changed"):
+    names = {"date": "Submittal Date", "ref": "Reference No.", "subject": "Subject"}
+    small += " Updated: " + ", ".join(names[k] for k in info["fields_changed"]) + "."
 st.markdown(f'<div class="ready {cls}"><div class="big">{big}</div>'
             f'<div class="small">{html.escape(name)}</div><div class="small">{small}</div></div>',
             unsafe_allow_html=True)
