@@ -1,9 +1,9 @@
 """
 RFI Note Transfer - Streamlit app.
 
-Upload one or more marked-up drawing PDFs (comment notes in any colour) and an
-RFI PDF. The numbered points in the RFI are replaced with the note text;
-everything else in the RFI stays exactly as it was.
+Upload one or more marked-up drawing PDFs (comment notes in any colour). The app
+writes the notes as numbered points into a new RFI, made from the blank RFI form
+that ships with the app. The description box grows with the number of points.
 
 Run:  python -m streamlit run streamlit_app.py
 """
@@ -130,8 +130,8 @@ st.markdown("""
 <div class="hero">
   <span class="tag">RDS · CBD2</span>
   <h1>📄 RFI Note Transfer</h1>
-  <p>Puts the notes from your marked-up drawings (any colour, one or many drawings)
-  into the numbered points of an RFI. The rest of the RFI is left exactly as it was.</p>
+  <p>Upload your marked-up drawings (notes in any colour, one or many drawings) and
+  the RFI is created for you, with every note as a numbered point.</p>
 </div>
 """, unsafe_allow_html=True)
 
@@ -148,27 +148,34 @@ def start_over():
 
 
 # ------------------------------------------------------------------ uploads
-step(1, "Upload files", "Marked-up drawing(s) and the RFI to fill in")
-c1, c2 = st.columns(2)
-with c1:
-    with st.container(border=True, key="upcard_d"):
-        st.markdown("**🗺️ Marked-up drawing PDF(s)**  \n"
-                    "<span style='color:#5B6675;font-size:.85rem'>One or more drawings · "
-                    "notes in any colour · select several files at once</span>",
-                    unsafe_allow_html=True)
-        drawings = st.file_uploader("Drawings", type=["pdf"], accept_multiple_files=True,
-                                    label_visibility="collapsed", key=f"drawings_{rnd}")
-with c2:
-    with st.container(border=True, key="upcard_r"):
-        st.markdown("**📋 RFI PDF**  \n"
-                    "<span style='color:#5B6675;font-size:.85rem'>RDS-CBD2-RFI-xxxx</span>",
-                    unsafe_allow_html=True)
-        rfi = st.file_uploader("RFI", type=["pdf"], label_visibility="collapsed",
-                               key=f"rfi_{rnd}")
+step(1, "Upload your drawings", "The RFI is created automatically from the notes on them")
+with st.container(border=True, key="upcard_d"):
+    st.markdown("**🗺️ Marked-up drawing PDF(s)**  \n"
+                "<span style='color:#5B6675;font-size:.85rem'>One or more drawings · "
+                "notes in any colour · select several files at once</span>",
+                unsafe_allow_html=True)
+    drawings = st.file_uploader("Drawings", type=["pdf"], accept_multiple_files=True,
+                                label_visibility="collapsed", key=f"drawings_{rnd}")
+with st.expander("Use a different RFI form (optional)"):
+    st.caption("Not needed: the standard RDS-CBD2 RFI form is built in. Upload an RFI PDF here "
+               "only if the points must go into another form.")
+    rfi = st.file_uploader("RFI form", type=["pdf"], label_visibility="collapsed",
+                           key=f"rfi_{rnd}")
 
-if not drawings or not rfi:
-    st.info("👆 Upload both PDFs to continue.")
+if not drawings:
+    st.info("👆 Upload the marked-up drawing PDF(s) to continue.")
     st.stop()
+if rfi is None and not os.path.exists(rfi_core.DEFAULT_TEMPLATE):
+    st.error("The built-in RFI form (templates/rfi_form.pdf) is missing from the app. "
+             "Add it back, or upload an RFI form above.")
+    st.stop()
+
+
+@st.cache_data(show_spinner=False)
+def builtin_form(path, mtime):
+    """Layout of the built-in form: the same for every session, so read it once."""
+    return rfi_core.find_points_region(path), rfi_core.find_header_fields(path)
+
 
 # keep files in a per-session temp folder
 if "tmp" not in st.session_state:
@@ -186,9 +193,9 @@ def save(upload, sub=""):
 
 
 # re-extract only when the uploaded files change
-key = tuple((d.name, d.size) for d in drawings) + ((rfi.name, rfi.size),)
+key = tuple((d.name, d.size) for d in drawings) + ((rfi.name, rfi.size) if rfi else ("built-in",),)
 if st.session_state.get("key") != key:
-    with st.spinner("Reading the drawings and the RFI…"):
+    with st.spinner("Reading the drawings…"):
         notes, warnings = [], []
         for k, d in enumerate(drawings):
             try:
@@ -199,41 +206,44 @@ if st.session_state.get("key") != key:
                 continue
             for n in found:
                 n["dwg_index"] = k
-            if not found:
+            if not any(n["comment"] for n in found):
                 warnings.append(f"{d.name}: no comment notes found in this drawing "
                                 "(notes must be PDF comments / callouts, not flattened into the drawing).")
-            elif not any(n["comment"] for n in found):
-                warnings.append(f"{d.name}: only short title-block text was found. "
-                                "It is listed under 'Other markups' if you need it.")
             notes.extend(found)
-        rfi_path = save(rfi)
         try:
-            region = rfi_core.find_points_region(rfi_path)
+            if rfi is None:
+                rfi_path = rfi_core.DEFAULT_TEMPLATE
+                region, field_info = builtin_form(rfi_path, os.path.getmtime(rfi_path))
+            else:
+                rfi_path = save(rfi)
+                region = rfi_core.find_points_region(rfi_path)
+                try:
+                    field_info = rfi_core.find_header_fields(rfi_path)
+                except Exception:  # noqa: BLE001 - the details are optional
+                    field_info = {}
         except Exception as e:  # noqa: BLE001
             st.error(f"Could not read the RFI form: {e}  \n"
                      "Please upload the original digital RFI PDF (page 1 must hold the "
-                     "description section).")
+                     "description section), or remove it to use the built-in form.")
             st.stop()
-        try:
-            field_info = rfi_core.find_header_fields(rfi_path)
-        except Exception:  # noqa: BLE001 - the details are optional
-            field_info = {}
     st.session_state.update(key=key, notes=notes, warnings=warnings, region=region,
-                            field_info=field_info,
-                            rfi_path=rfi_path, result=None, built_key=None, generated=False,
-                            original_for=None)
+                            field_info=field_info, rfi_path=rfi_path, builtin=rfi is None,
+                            result=None, built_key=None)
     # reset widget state for the new set of notes
     for k in list(st.session_state.keys()):
         if k.startswith(("use_", "txt_", "ref_", "extra_", "del_", "fld_")):
             del st.session_state[k]
 
-# every note is offered (any colour); real comments are ticked, short title-block
-# style entries ('00', 'IFC SUBMISSION') are listed separately and left unticked
-notes = sorted(st.session_state.notes, key=lambda n: (not n["comment"], n.get("dwg_index", 0)))
+# every review note is used, whatever its colour. Title-block entries typed on the sheet
+# (revision '00', 'IFC SUBMISSION') are not points and are left out.
+builtin = st.session_state.get("builtin", True)
+all_notes = st.session_state.notes
+notes = sorted((n for n in all_notes if n["comment"]), key=lambda n: n.get("dwg_index", 0))
+skipped = len(all_notes) - len(notes)
 for w in st.session_state.warnings:
     st.warning(w, icon="⚠️")
 _reg = st.session_state.get("region") or {}
-if _reg.get("mode") in ("append", "empty"):
+if not builtin and _reg.get("mode") in ("append", "empty"):
     st.info(_reg["message"] + " Check the preview below before downloading.", icon="ℹ️")
 
 stats_row = st.container()  # filled in once the points are known
@@ -255,11 +265,17 @@ def _set_today():
     st.session_state["fld_date"] = _today_like(f["value"] if f else "")
 
 
+# the built-in form is blank: start with today's date and the RFI number prefix
+FIELD_DEFAULTS = {"date": _today_like(""), "ref": "RDS-CBD2-RFI-"} if builtin else {}
+
+
 new_fields = {}
 with st.container(border=True, key="detailscard"):
     st.markdown("**📋 RFI details**  \n<span style='color:#5B6675;font-size:.85rem'>"
-                "Read from the RFI. Change any of them before generating; "
-                "fields you leave as they are stay untouched.</span>", unsafe_allow_html=True)
+                + ("Fill in the reference number and the subject. The date is today's."
+                   if builtin else
+                   "Read from the RFI form. Fields you leave as they are stay untouched.")
+                + "</span>", unsafe_allow_html=True)
 
     def field_input(col, key, label, area=False):
         f = field_info.get(key)
@@ -271,7 +287,7 @@ with st.container(border=True, key="detailscard"):
             col.text_input(label, value="", disabled=True, key=f"fld_{key}_na",
                            placeholder="This RFI is a scan - the text cannot be changed")
             return
-        st.session_state.setdefault(f"fld_{key}", f["value"])
+        st.session_state.setdefault(f"fld_{key}", f["value"] or FIELD_DEFAULTS.get(key, ""))
         if area:
             new_fields[key] = col.text_area(label, key=f"fld_{key}", height=68)
         else:
@@ -284,16 +300,21 @@ with st.container(border=True, key="detailscard"):
     field_input(d3, "ref", "Reference No.")
     field_input(st, "project", "Project")
     field_input(st, "subject", "Subject", area=True)
+    intro = ""
+    if _reg.get("mode") != "points":
+        st.session_state.setdefault("fld_intro", rfi_core.DEFAULT_INTRO)
+        intro = st.text_area("Opening line (written above point 1)", key="fld_intro", height=68)
 changed_fields = {k: v for k, v in new_fields.items()
                   if " ".join(v.split()) != " ".join(field_info[k]["value"].split())}
 
 # ------------------------------------------------------------------ review
 step(2, "Check the points",
-     "Ticked notes become points 1, 2, 3… in the RFI, in this order. You can edit the text.")
+     "Every note becomes a point 1, 2, 3… in the RFI, in this order. "
+     "Untick a note to leave it out; you can edit the text.")
 add_ref = st.toggle('Add a "Ref: drawing no." line under each point', value=True)
 
 def note_card(i, n, label):
-    chips = [f'<span class="chip {"yellow" if n["comment"] else "other"}">{label}</span>']
+    chips = [f'<span class="chip yellow">{label}</span>']
     sw = f'<span class="swatch" style="background:{n["colour"]}"></span>' if n["colour"] else ""
     chips.append(f'<span class="chip">{sw}{html.escape(str(n["drawing"]))}</span>')
     chips.append(f'<span class="chip">Page {n["page"]}</span>')
@@ -303,7 +324,7 @@ def note_card(i, n, label):
         chips.append(f'<span class="chip">{html.escape(n["author"])}</span>')
     with st.container(border=True, key=f"notecard_{i}"):
         a, b = st.columns([1, 14], vertical_alignment="top")
-        use = a.checkbox("Use", value=n["comment"], key=f"use_{i}")
+        use = a.checkbox("Use", value=True, key=f"use_{i}")
         b.markdown(f'<div class="note-head">{"".join(chips)}</div>', unsafe_allow_html=True)
         txt = b.text_area("Text", n["text"], key=f"txt_{i}", height=90,
                           label_visibility="collapsed", disabled=not use)
@@ -314,9 +335,8 @@ def note_card(i, n, label):
 
 
 points = []
-comments = [(i, n) for i, n in enumerate(notes) if n["comment"]]
-others = [(i, n) for i, n in enumerate(notes) if not n["comment"]]
-multi = len({n.get("dwg_index", 0) for _, n in comments}) > 1
+comments = list(enumerate(notes))
+multi = len({n.get("dwg_index", 0) for n in notes}) > 1
 last_dwg = None
 for k, (i, n) in enumerate(comments):
     if multi and n.get("dwg_index") != last_dwg:
@@ -326,16 +346,13 @@ for k, (i, n) in enumerate(comments):
     p = note_card(i, n, f"Note {k + 1}")
     if p:
         points.append(p)
-if others:
-    with st.expander(f"Other markups ({len(others)}): short title-block text, not ticked. "
-                     "Open to use any of them."):
-        for i, n in others:
-            p = note_card(i, n, "Other")
-            if p:
-                points.append(p)
 
 if not notes:
     st.warning("No comment notes were found in the drawing(s). You can still type points below.")
+if skipped:
+    st.caption(f"{skipped} title-block entr{'y' if skipped == 1 else 'ies'} typed on the "
+               "drawing(s), such as the revision number or “IFC SUBMISSION”, "
+               "are not review notes and were left out.")
 
 # ---- extra points: user can add as many as needed
 st.session_state.setdefault("extra_ids", [])
@@ -365,17 +382,8 @@ for j, eid in enumerate(st.session_state.extra_ids):
             points.append(txt.strip())
             n_extra += 1
 
-st.session_state.setdefault("generated", False)
-
-
-def do_generate():
-    st.session_state.generated = True
-
-
-b1, b2, _ = st.columns([2, 3, 5])
+b1, _ = st.columns([2, 8])
 b1.button("➕ Add extra point", on_click=add_extra, width="stretch")
-b2.button(f"⚙️ Generate RFI ({len(points)} points)", type="primary", on_click=do_generate,
-          disabled=not points, width="stretch", key="generate_btn")
 
 # ------------------------------------------------------------------ sidebar: live preview
 with st.sidebar:
@@ -396,7 +404,7 @@ with st.sidebar:
     st.markdown("**Files loaded**")
     for d in drawings:
         st.markdown(f"🗺️ {html.escape(d.name)}")
-    st.markdown(f"📋 {html.escape(rfi.name)}")
+    st.markdown(f"📋 {html.escape(rfi.name)}" if rfi else "📋 Built-in RFI form")
     st.divider()
     st.button("↺ Start over", width="stretch", on_click=start_over)
 
@@ -407,65 +415,63 @@ stat(s2, len(comments), "Notes found", 2)
 stat(s3, n_extra, "Extra points", 3)
 stat(s4, len(points), "Points in RFI", 4)
 
-if not st.session_state.generated:
-    st.stop()
-
-step(3, "Your RFI is ready", "It keeps updating if you change, add or remove points")
+step(3, "Your RFI is ready", "Created automatically. It keeps updating as you change, add or remove points")
 
 if not points:
     st.info("Tick a note or add an extra point to build the RFI.")
     st.stop()
 
 rfi_path = st.session_state.rfi_path
-build_key = (rfi_path, tuple(points), tuple(sorted(changed_fields.items())))
+build_key = (rfi_path, tuple(points), tuple(sorted(changed_fields.items())), intro)
 if st.session_state.get("built_key") != build_key:
+    ref_now = new_fields.get("ref", "") if builtin else changed_fields.get("ref", "")
+    new_ref = re.sub(r'[\\/:*?"<>|]+', "-", ref_now).strip(" .-")
     stem = os.path.splitext(os.path.basename(rfi_path))[0].rstrip("_")
-    new_ref = re.sub(r'[\\/:*?"<>|]+', "-", changed_fields.get("ref", "")).strip(" .-")
-    out = os.path.join(tmp, f"{new_ref}.pdf" if new_ref else f"{stem}_updated.pdf")
-    res_png = os.path.join(tmp, "result.png")
+    out_name = f"{new_ref}.pdf" if new_ref else ("RFI.pdf" if builtin else f"{stem}_updated.pdf")
+    out = os.path.join(tmp, "out", out_name)
+    os.makedirs(os.path.dirname(out), exist_ok=True)
     try:
         info = rfi_core.build_rfi(rfi_path, points, out, region=st.session_state.get("region"),
-                                  fields=changed_fields, field_info=field_info)
-        rfi_core.render_png(out, res_png, scale=1.6)
-        if "original_png" not in st.session_state or st.session_state.get("original_for") != rfi_path:
-            org_png = os.path.join(tmp, "original.png")
-            rfi_core.render_png(rfi_path, org_png, scale=1.6)
-            with open(org_png, "rb") as f:
-                st.session_state.update(original_png=f.read(), original_for=rfi_path)
-        with open(out, "rb") as f, open(res_png, "rb") as g:
-            st.session_state.result = (os.path.basename(out), f.read(), g.read(), info)
+                                  fields=changed_fields, field_info=field_info, intro=intro)
+        pngs = rfi_core.render_pages(out, scale=1.6)
+        with open(out, "rb") as f:
+            st.session_state.result = (out_name, f.read(), pngs, info)
     except Exception as e:  # noqa: BLE001
         st.error(f"The RFI could not be written: {e}")
         st.stop()
     st.session_state.built_key = build_key
 
-name, data, result_png, info = st.session_state.result
+name, data, result_pngs, info = st.session_state.result
 n = len(points)
+pages = info.get("pages", 1)
 if info["overflow"]:
-    cls, big, small = "bad", "🚫 The points do not fit in the RFI", \
-        "Please shorten or remove some points. The download below is incomplete."
+    cls, big, small = "bad", "🚫 The points do not fit in this RFI form", \
+        "This form could not be extended. Please shorten or remove some points, " \
+        "or use the built-in form. The download below is incomplete."
+elif info.get("grown"):
+    cls, big, small = "", f"✅ {n} point(s) ready in the RFI", \
+        "The description box was made bigger to hold every point" \
+        + (f"; the RFI now has {pages} pages." if pages > 1 else ".")
 elif info["font_size"] < info["region"]["font_size"]:
     cls, big, small = "warn", f"✅ {n} point(s) ready, font reduced to {info['font_size']}pt", \
         "The text was made smaller so that every point fits."
 else:
     cls, big, small = "", f"✅ {n} point(s) ready in the RFI", \
         "Every ticked note and extra point is in the document below."
-if info.get("fields_changed"):
-    names = {"date": "Submittal Date", "ref": "Reference No.", "subject": "Subject",
-             "project": "Project"}
-    small += " Updated: " + ", ".join(names[k] for k in info["fields_changed"]) + "."
+if builtin:
+    todo = []
+    if not re.search(r"\d", new_fields.get("ref", "")):
+        todo.append("the RFI number in Reference No.")
+    if not new_fields.get("subject", "").strip():
+        todo.append("the Subject")
+    if todo:
+        st.warning("Still to fill in under RFI details: " + " and ".join(todo) + ".", icon="✏️")
 st.markdown(f'<div class="ready {cls}"><div class="big">{big}</div>'
             f'<div class="small">{html.escape(name)}</div><div class="small">{small}</div></div>',
             unsafe_allow_html=True)
-st.download_button(f"⬇ Download updated RFI ({n} points)", data, file_name=name,
+st.download_button(f"⬇ Download RFI ({n} points)", data, file_name=name,
                    mime="application/pdf", type="primary")
 
-tab_new, tab_old, tab_side = st.tabs(["📄 Updated RFI", "🗂 Original RFI", "↔ Side by side"])
-with tab_new:
-    st.image(result_png, width="stretch")
-with tab_old:
-    st.image(st.session_state.original_png, width="stretch")
-with tab_side:
-    o, r = st.columns(2)
-    o.image(st.session_state.original_png, caption="Original", width="stretch")
-    r.image(result_png, caption="Updated", width="stretch")
+for k, png in enumerate(result_pngs, 1):
+    st.image(png, caption=f"Page {k} of {len(result_pngs)}" if len(result_pngs) > 1 else None,
+             width="stretch")
